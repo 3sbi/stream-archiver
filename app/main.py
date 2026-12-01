@@ -118,6 +118,7 @@ def main():
         f"watermark={Config.TELEGRAM_WATERMARK_TEXT}"
     )
     uploader.start()
+    recorder.start_recovery()
     stream_was_live: bool = False
     in_grace_period: bool = False
     grace_period_start: float = 0
@@ -149,15 +150,20 @@ def main():
 
             # Stream just started
             if live and not stream_was_live:
-                info = get_stream_info(platform)
-                if info:
-                    logger.info("🚀 LIVE STREAM DETECTED")
-                    recorder.start_recording(
-                        url, info.title, info.startedAt, channel_name
+                if recorder.watcher_running():
+                    logger.info(
+                        "Previous recording watcher still finalizing, waiting before restart"
                     )
-                    stream_was_live = True
-                    last_title_update = time.time()
-                    in_grace_period = False
+                else:
+                    info = get_stream_info(platform)
+                    if info:
+                        logger.info("🚀 LIVE STREAM DETECTED")
+                        recorder.start_recording(
+                            url, info.title, info.startedAt, channel_name
+                        )
+                        stream_was_live = True
+                        last_title_update = time.time()
+                        in_grace_period = False
 
             # Stream ended or interrupted
             elif not live and stream_was_live:
@@ -230,6 +236,12 @@ def main():
                             Config.GRACE_PERIOD,
                         )
 
+        except RuntimeError as exc:
+            if "Previous recording watcher is still running" in str(exc):
+                logger.warning("%s", exc)
+            else:
+                logger.exception("MAIN LOOP ERROR")
+                traceback.print_exc()
         except Exception:
             logger.exception("MAIN LOOP ERROR")
             traceback.print_exc()

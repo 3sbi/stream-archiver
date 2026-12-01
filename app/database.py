@@ -25,6 +25,14 @@ class Database:
             for row in self.conn.execute("SELECT filename FROM group_upload_attempts")
         }
 
+    def get_streams(self) -> dict[str, tuple[str | None, str | None]]:
+        return {
+            row[0]: (row[1], row[2])
+            for row in self.conn.execute(
+                "SELECT session_id, title, started_at FROM streams"
+            )
+        }
+
     def create_tables(self):
         cur = self.conn.cursor()
         cur.execute("""

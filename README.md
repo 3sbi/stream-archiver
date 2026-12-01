@@ -71,14 +71,20 @@ body from the API server; check these for the reason the request failed.
 Blocked files are excluded from later batches, so they do not prevent newer files
 from uploading. They remain on disk until handled manually.
 
+On startup, segments left in `SEGMENTS_DIR` by previous runs are scanned and queued
+for upload if they are absent from both `uploaded_segments` and
+`group_upload_attempts`. Recovery runs in the background, groups files by session
+when `GROUP_SEGMENTS=true`, and skips the session currently being recorded. Captions
+come from the matching `streams` row; when that row is missing, the session name and
+its embedded timestamp are used instead.
+
 Verify the affected album in the main channel before retrying. If it is absent,
 stop that recorder instance and remove only the affected filenames from
 `group_upload_attempts` in its database. Retain the files and the
-`uploaded_segments` records. There is currently no startup recovery of old sessions,
-so clearing an attempt alone does not schedule a retry after restarting.
+`uploaded_segments` records. The next start will recover them.
 For a split file, verify its parts too: attempts use the original filename and
 `<original-stem>_partNNNN.mp4` filenames. Retain confirmed part records to avoid
-resending them during a manual retry.
+resending them during a retry.
 
 ### Tests
 

@@ -21,6 +21,12 @@ logger = logging.getLogger(__name__)
 MAX_GROUP_UPLOAD_SIZE = 10
 # Re-enqueue if upload hasn't completed within this many multiples of SEGMENT_TIME
 STALE_UPLOAD_MULTIPLIER = 3
+# Files recovered at startup were written as <session>_<number>.mp4
+SEGMENT_FILE_RE = re.compile(r"^(?P<session>.+)_(?P<number>\d+)\.mp4$")
+# Sessions created by start_recording() contain this timestamp
+SESSION_TIMESTAMP_RE = re.compile(
+    r"_(?P<timestamp>\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2})$"
+)
 
 
 class Recorder:
@@ -117,9 +123,12 @@ class Recorder:
         self.streamlink.stdout.close()
         self.running = True
 
+    def watcher_running(self) -> bool:
+        return self._watcher_thread is not None and self._watcher_thread.is_alive()
+
     def start_recording(self, url: str, title: str, started_at: str, channel_name: str):
         # shortcut: starts wait for final uploads, isolate session state to allow overlap.
-        if self._watcher_thread is not None and self._watcher_thread.is_alive():
+        if self.watcher_running():
             raise RuntimeError(
                 "Previous recording watcher is still running; retry later"
             )
@@ -155,6 +164,13 @@ class Recorder:
             target=self.segment_watcher, daemon=True
         )
         self._watcher_thread.start()
+
+    def start_recovery(self) -> None:
+        threading.Thread(
+            target=self.recover_unuploaded_segments,
+            name="segment-recovery",
+            daemon=True,
+        ).start()
 
     def stop_recording(self) -> None:
         self.running = False
@@ -431,12 +447,108 @@ class Recorder:
             caption = self.build_caption()
             uploader.enqueue(str(file), caption)
 
-    def build_caption(self) -> str:
-        date = datetime.fromisoformat(self.started_at).astimezone(
-            ZoneInfo(Config.TIMEZONE)
+    def recover_unuploaded_segments(self) -> None:
+        """Upload segments left on disk by previous runs.
+
+        Discovery is intentionally global here: the regular watcher only looks at
+        the session it is currently recording, so files from an older session are
+        otherwise never seen after a container restart.
+        """
+        uploaded = {Path(name).name for name in db.get_uploaded_files()}
+        attempted = set(db.get_attempted_files())
+        streams = db.get_streams()
+        candidates: dict[str, list[tuple[int, Path]]] = {}
+
+        for path in sorted(Path(Config.SEGMENTS_DIR).glob("*.mp4")):
+            match = SEGMENT_FILE_RE.fullmatch(path.name)
+            if not match:
+                continue
+            if path.name in uploaded or path.name in attempted:
+                continue
+            session = match["session"]
+            if session == self.current_session:
+                continue
+            candidates.setdefault(session, []).append((int(match["number"]), path))
+
+        if not candidates:
+            logger.info("No unuploaded segments found to recover")
+            return
+
+        logger.info(
+            "Recovering unuploaded segments from %d session(s)", len(candidates)
         )
-        caption = f"{self.current_title}\n{date.strftime('%d.%m.%Y')}"
+        for session, segments in sorted(candidates.items()):
+            if session == self.current_session:
+                continue
+            title, started_at = streams.get(session, (None, None))
+            caption = self.format_caption(title, started_at, session)
+            segments.sort(key=lambda item: item[0])
+            if Config.GROUP_SEGMENTS:
+                self._recover_group_segments(session, segments, caption)
+            else:
+                for _, path in segments:
+                    if session == self.current_session:
+                        break
+                    uploader.enqueue(str(path), caption)
+
+    def _recover_group_segments(
+        self, session: str, segments: list[tuple[int, Path]], caption: str
+    ) -> None:
+        batch: list[tuple[str, str]] = []
+        for _, path in segments:
+            if session == self.current_session:
+                break
+            batch.append((str(path), caption))
+            if len(batch) >= MAX_GROUP_UPLOAD_SIZE:
+                self._flush_recovered_group(batch, session)
+                batch = []
+        if batch and session != self.current_session:
+            self._flush_recovered_group(batch, session)
+
+    def _flush_recovered_group(
+        self, batch: list[tuple[str, str]], session: str
+    ) -> None:
+        sent = self._upload_group_batch(batch, set())
+        if len(sent) != len(batch):
+            pending = [Path(path).name for path, _ in batch if path not in sent]
+            logger.warning(
+                "Recovery upload incomplete for %s; keeping local files: %s",
+                session,
+                pending,
+            )
+
+    @staticmethod
+    def format_caption(
+        title: str | None, started_at: str | None, session: str | None = None
+    ) -> str:
+        date: datetime | None = None
+        if started_at:
+            try:
+                date = datetime.fromisoformat(started_at).astimezone(
+                    ZoneInfo(Config.TIMEZONE)
+                )
+            except (TypeError, ValueError):
+                date = None
+        if date is None and session:
+            match = SESSION_TIMESTAMP_RE.search(session)
+            if match:
+                try:
+                    date = datetime.strptime(
+                        match["timestamp"], "%Y-%m-%dT%H-%M-%S"
+                    ).replace(tzinfo=ZoneInfo(Config.TIMEZONE))
+                except ValueError:
+                    date = None
+        if date is None:
+            date = datetime.now(ZoneInfo(Config.TIMEZONE))
+        if not title and session:
+            title = SESSION_TIMESTAMP_RE.sub("", session)
+        caption = f"{title or Config.channel()}\n{date.strftime('%d.%m.%Y')}"
         return caption[:1024]
+
+    def build_caption(self) -> str:
+        return self.format_caption(
+            self.current_title, self.started_at, self.current_session
+        )
 
 
 recorder = Recorder()

@@ -21,6 +21,8 @@ class UploadWorker:
             queue.Queue()
         )
         self.thread = threading.Thread(target=self._worker, daemon=True)
+        # Startup recovery and the live watcher can both send albums.
+        self._group_lock = threading.RLock()
         self._first_message_id: int | None = None
 
     def start(self) -> None:
@@ -60,72 +62,81 @@ class UploadWorker:
         if not files:
             return uploaded_set
 
-        try:
-            uploaded_set = {
-                path for path, _ in files if db.is_uploaded(os.path.basename(path))
-            }
-            files = [
-                (path, caption) for path, caption in files if path not in uploaded_set
-            ]
-            attempted = db.get_attempted_files()
-            files = [
-                (path, caption)
-                for path, caption in files
-                if os.path.basename(path) not in attempted
-            ]
-            if not files:
-                return uploaded_set
-            for i, (path, caption) in enumerate(files):
-                if os.path.getsize(path) > MAX_UPLOAD_SIZE:
-                    uploaded_set.update(self.upload_group(files[:i]))
-                    if self._upload_oversized(path, caption):
-                        uploaded_set.add(path)
-                    uploaded_set.update(self.upload_group(files[i + 1 :]))
+        # Serialize albums from recovery and the live watcher so their message
+        # anchors and Telegram requests never interleave.
+        with self._group_lock:
+            try:
+                uploaded_set = {
+                    path for path, _ in files if db.is_uploaded(os.path.basename(path))
+                }
+                files = [
+                    (path, caption)
+                    for path, caption in files
+                    if path not in uploaded_set
+                ]
+                attempted = db.get_attempted_files()
+                files = [
+                    (path, caption)
+                    for path, caption in files
+                    if os.path.basename(path) not in attempted
+                ]
+                if not files:
                     return uploaded_set
-            if not db.claim_group_upload([os.path.basename(path) for path, _ in files]):
-                logger.warning(
-                    "Group upload already attempted; verify delivery before retrying. "
-                    "Keeping local files: %s",
-                    [os.path.basename(path) for path, _ in files],
-                )
-                return uploaded_set
-
-            file_type = (
-                "video" if Config.TELEGRAM_UPLOAD_MODE == "video" else "document"
-            )
-            result = telegram.upload_media_group(
-                files=files,
-                chat_id=Config.TELEGRAM_CHANNEL_ID,
-                file_type=file_type,
-            )
-            if not result or len(result) != len(files):
-                logger.warning(
-                    "Group delivery unconfirmed; keeping local files and blocking "
-                    "automatic retries until delivery is verified"
-                )
-                return uploaded_set
-            if result:
-                first_id = telegram.get_message_id(result[0])
-                if self._first_message_id is None and first_id is not None:
-                    self._first_message_id = first_id
-
-                for i, (file_path, _) in enumerate(files):
-                    filename = os.path.basename(file_path)
-                    msg_id = (
-                        telegram.get_message_id(result[i]) if i < len(result) else None
+                for i, (path, caption) in enumerate(files):
+                    if os.path.getsize(path) > MAX_UPLOAD_SIZE:
+                        uploaded_set.update(self.upload_group(files[:i]))
+                        if self._upload_oversized(path, caption):
+                            uploaded_set.add(path)
+                        uploaded_set.update(self.upload_group(files[i + 1 :]))
+                        return uploaded_set
+                if not db.claim_group_upload(
+                    [os.path.basename(path) for path, _ in files]
+                ):
+                    logger.warning(
+                        "Group upload already attempted; verify delivery before retrying. "
+                        "Keeping local files: %s",
+                        [os.path.basename(path) for path, _ in files],
                     )
-                    db.mark_uploaded(filename, msg_id)
-                    uploaded_set.add(file_path)
+                    return uploaded_set
 
-                self._send_to_second_channel(files)
+                file_type = (
+                    "video" if Config.TELEGRAM_UPLOAD_MODE == "video" else "document"
+                )
+                result = telegram.upload_media_group(
+                    files=files,
+                    chat_id=Config.TELEGRAM_CHANNEL_ID,
+                    file_type=file_type,
+                )
+                if not result or len(result) != len(files):
+                    logger.warning(
+                        "Group delivery unconfirmed; keeping local files and blocking "
+                        "automatic retries until delivery is verified"
+                    )
+                    return uploaded_set
+                if result:
+                    first_id = telegram.get_message_id(result[0])
+                    if self._first_message_id is None and first_id is not None:
+                        self._first_message_id = first_id
 
-                for file_path, _ in files:
-                    if os.path.exists(file_path):
-                        os.remove(file_path)
-        except Exception:
-            logger.exception("Upload group error")
-            # Don't delete files on error to avoid re-uploading duplicates if they were actually sent
-            pass
+                    for i, (file_path, _) in enumerate(files):
+                        filename = os.path.basename(file_path)
+                        msg_id = (
+                            telegram.get_message_id(result[i])
+                            if i < len(result)
+                            else None
+                        )
+                        db.mark_uploaded(filename, msg_id)
+                        uploaded_set.add(file_path)
+
+                    self._send_to_second_channel(files)
+
+                    for file_path, _ in files:
+                        if os.path.exists(file_path):
+                            os.remove(file_path)
+            except Exception:
+                logger.exception("Upload group error")
+                # Don't delete files on error to avoid re-uploading duplicates if they were actually sent
+                pass
 
         return uploaded_set
 

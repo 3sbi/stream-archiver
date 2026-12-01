@@ -804,6 +804,95 @@ class GroupUploadTests(unittest.TestCase):
         self.recorder._start_watcher_thread.assert_called_once()
         self.assertEqual(self.recorder._stop_pipeline.call_count, 2)
 
+    def test_recovery_uploads_unuploaded_segments_from_old_sessions(self):
+        self.db.create_stream("session", "Old title", "2026-11-20T10:00:00+00:00")
+
+        with patch.object(Config, "GROUP_SEGMENTS", True):
+            self.recorder.recover_unuploaded_segments()
+
+        self.post.assert_called_once()
+        media = json.loads(self.post.call_args.kwargs["data"]["media"])
+        self.assertEqual(media[0]["caption"], "Old title\n20.11.2026")
+        self.assertEqual(
+            {Path(item["media"].removeprefix("file://")).name for item in media},
+            {Path(path).name for path, _ in self.files},
+        )
+        self.assertEqual(
+            self.db.get_uploaded_files(),
+            {Path(path).name for path, _ in self.files},
+        )
+        self.assertTrue(all(not Path(path).exists() for path, _ in self.files))
+
+    def test_recovery_skips_uploaded_attempted_and_non_segment_files(self):
+        uploaded, _ = self.files[0]
+        attempted, _ = self.files[1]
+        self.db.mark_uploaded(Path(uploaded).name, 42)
+        self.db.conn.execute(
+            "INSERT INTO group_upload_attempts (filename) VALUES (?)",
+            (Path(attempted).name,),
+        )
+        self.db.conn.commit()
+        (self.root / "notes.mp4").write_bytes(b"video")
+        (self.root / "session_x.jpg").write_bytes(b"image")
+        (self.root / "session_part0001.mp4").write_bytes(b"video")
+
+        with patch.object(Config, "GROUP_SEGMENTS", True):
+            self.recorder.recover_unuploaded_segments()
+
+        media = json.loads(self.post.call_args.kwargs["data"]["media"])
+        uploaded_names = {
+            Path(item["media"].removeprefix("file://")).name for item in media
+        }
+        self.assertEqual(
+            uploaded_names,
+            {Path(path).name for path, _ in self.files[2:]},
+        )
+
+    def test_recovery_enqueues_segments_when_grouping_is_disabled(self):
+        self.db.create_stream("session", "Old title", "2026-11-20T10:00:00+00:00")
+        self.worker.enqueue = Mock()
+
+        with patch.object(Config, "GROUP_SEGMENTS", False):
+            self.recorder.recover_unuploaded_segments()
+
+        self.assertEqual(
+            [Path(call.args[0]).name for call in self.worker.enqueue.call_args_list],
+            [Path(path).name for path, _ in self.files],
+        )
+        self.assertTrue(
+            all(
+                call.args[1] == "Old title\n20.11.2026"
+                for call in self.worker.enqueue.call_args_list
+            )
+        )
+        self.post.assert_not_called()
+
+    def test_recovery_skips_the_session_being_recorded(self):
+        other = self.root / "other_1.mp4"
+        other.write_bytes(b"video")
+        self.recorder.current_session = "session"
+        self.worker.enqueue = Mock()
+
+        with patch.object(Config, "GROUP_SEGMENTS", False):
+            self.recorder.recover_unuploaded_segments()
+
+        self.worker.enqueue.assert_called_once()
+        self.assertEqual(self.worker.enqueue.call_args.args[0], str(other))
+
+    def test_recovery_caption_falls_back_to_session_name_and_timestamp(self):
+        segment = self.root / "channel_2026-11-20T10-00-00_1.mp4"
+        segment.write_bytes(b"video")
+        self.worker.enqueue = Mock()
+
+        with patch.object(Config, "GROUP_SEGMENTS", False):
+            self.recorder.recover_unuploaded_segments()
+
+        captions = {
+            Path(call.args[0]).name: call.args[1]
+            for call in self.worker.enqueue.call_args_list
+        }
+        self.assertEqual(captions[segment.name], "channel\n20.11.2026")
+
 
 if __name__ == "__main__":
     unittest.main()
