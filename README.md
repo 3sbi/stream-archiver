@@ -55,6 +55,12 @@ Recording stops when free space reaches `MIN_FREE_DISK_GB`, before flushing coll
 segments. The main loop also checks disk space while an upload is running. Recording
 can start again after space is available and the previous watcher has finished.
 
+If free space is already below `MIN_FREE_DISK_GB` when a stream is detected (or at
+any poll), the recorder uploads leftover segments that are neither uploaded nor
+blocked in `group_upload_attempts`, in the background, until enough space is freed.
+It does not log an error or start a new recording while space is low. If no
+uploadable segments remain, free space must be reclaimed manually (see below).
+
 Completed files larger than 2,000,000,000 bytes trigger an early flush and are
 split with FFmpeg without re-encoding.
 Every part is checked against that limit before sending. Splitting needs temporary

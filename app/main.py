@@ -2,7 +2,6 @@ import logging
 import os
 import subprocess
 import time
-import traceback
 
 import psutil
 
@@ -127,6 +126,7 @@ def main():
     while True:
         try:
             log_memory()
+            recorder.start_disk_cleanup()
 
             if recorder.running:
                 try:
@@ -154,16 +154,25 @@ def main():
                     logger.info(
                         "Previous recording watcher still finalizing, waiting before restart"
                     )
+                elif recorder.free_space_gb() < Config.MIN_FREE_DISK_GB:
+                    logger.debug("Waiting for free disk space before starting recording")
                 else:
                     info = get_stream_info(platform)
                     if info:
-                        logger.info("🚀 LIVE STREAM DETECTED")
-                        recorder.start_recording(
-                            url, info.title, info.startedAt, channel_name
-                        )
-                        stream_was_live = True
-                        last_title_update = time.time()
-                        in_grace_period = False
+                        try:
+                            recorder.start_recording(
+                                url, info.title, info.startedAt, channel_name
+                            )
+                        except RuntimeError as exc:
+                            if "Disk space low" not in str(exc):
+                                raise
+                            logger.warning("Recording not started: %s", exc)
+                            recorder.start_disk_cleanup()
+                        else:
+                            logger.info("🚀 LIVE STREAM DETECTED")
+                            stream_was_live = True
+                            last_title_update = time.time()
+                            in_grace_period = False
 
             # Stream ended or interrupted
             elif not live and stream_was_live:
@@ -239,12 +248,13 @@ def main():
         except RuntimeError as exc:
             if "Previous recording watcher is still running" in str(exc):
                 logger.warning("%s", exc)
+            elif "Disk space low" in str(exc):
+                logger.warning("Recording paused: %s", exc)
+                recorder.start_disk_cleanup()
             else:
                 logger.exception("MAIN LOOP ERROR")
-                traceback.print_exc()
         except Exception:
             logger.exception("MAIN LOOP ERROR")
-            traceback.print_exc()
 
         time.sleep(Config.CHECK_INTERVAL)
 

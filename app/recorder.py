@@ -41,6 +41,9 @@ class Recorder:
         self.ffmpeg: subprocess.Popen[bytes] | None = None
         self._watcher_thread: threading.Thread | None = None
         self._pipeline_lock = threading.Lock()
+        self._cleanup_lock = threading.Lock()
+        self._cleanup_thread: threading.Thread | None = None
+        self._queued_uploads: set[str] = set()
 
     def free_space_gb(self) -> float:
         usage = shutil.disk_usage(Config.SEGMENTS_DIR)
@@ -54,6 +57,88 @@ class Recorder:
         if free < Config.MIN_FREE_DISK_GB:
             logger.warning(f"Disk space low ({free:.2f}GB)")
             raise RuntimeError(f"Disk space low ({free:.2f}GB)")
+
+    def start_disk_cleanup(self) -> None:
+        """Upload pending segments in the background when free space is low.
+
+        Does nothing while recording or finalization is active, since those paths
+        already flush segments, or when a cleanup is already running.
+        """
+        if self.free_space_gb() >= Config.MIN_FREE_DISK_GB:
+            return
+        with self._cleanup_lock:
+            if (
+                self.running
+                or self.watcher_running()
+                or (self._cleanup_thread is not None and self._cleanup_thread.is_alive())
+            ):
+                return
+            self._cleanup_thread = threading.Thread(
+                target=self._cleanup_pending_segments,
+                name="disk-cleanup",
+                daemon=True,
+            )
+            self._cleanup_thread.start()
+
+    def _cleanup_pending_segments(self) -> None:
+        try:
+            free = self.free_space_gb()
+            logger.warning(
+                "Disk space low (%.2fGB); uploading pending segments to free space",
+                free,
+            )
+            uploaded = set(db.get_uploaded_files())
+            attempted = set(db.get_attempted_files())
+            candidates: list[tuple[str, Path]] = []
+            for path in sorted(Path(Config.SEGMENTS_DIR).glob("*.mp4")):
+                match = SEGMENT_FILE_RE.fullmatch(path.name)
+                if match and path.name not in uploaded and path.name not in attempted:
+                    candidates.append((match["session"], path))
+            if not candidates:
+                logger.warning("No uploadable segments found to free disk space")
+                return
+
+            streams = db.get_streams()
+            logger.info("Disk cleanup: %d pending segment(s) to upload", len(candidates))
+            if Config.GROUP_SEGMENTS:
+                for offset in range(0, len(candidates), MAX_GROUP_UPLOAD_SIZE):
+                    batch: list[tuple[str, str]] = []
+                    for session, path in candidates[
+                        offset : offset + MAX_GROUP_UPLOAD_SIZE
+                    ]:
+                        title, started_at = streams.get(session, (None, None))
+                        batch.append(
+                            (str(path), self.format_caption(title, started_at, session))
+                        )
+                    self._upload_group_batch(batch, set())
+                    if self.free_space_gb() >= Config.MIN_FREE_DISK_GB:
+                        break
+            else:
+                for session, path in candidates:
+                    title, started_at = streams.get(session, (None, None))
+                    self._enqueue_cleanup_upload(
+                        path, self.format_caption(title, started_at, session)
+                    )
+        except Exception:
+            logger.exception("Disk cleanup failed")
+
+    def _enqueue_cleanup_upload(self, path: Path, caption: str) -> None:
+        file_str = str(path)
+        with self._cleanup_lock:
+            if file_str in self._queued_uploads:
+                return
+            self._queued_uploads.add(file_str)
+
+        def on_uploaded(filename: str, success: bool = False) -> None:
+            with self._cleanup_lock:
+                self._queued_uploads.discard(filename)
+
+        try:
+            uploader.enqueue(file_str, caption, on_uploaded)
+        except Exception:
+            with self._cleanup_lock:
+                self._queued_uploads.discard(file_str)
+            raise
 
     def _build_streamlink_cmd(self, url: str) -> list[str]:
         return [

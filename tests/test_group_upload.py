@@ -82,6 +82,12 @@ class GroupUploadTests(unittest.TestCase):
         sleep = patch("app.telegram_sender.time.sleep")
         self.sleep = sleep.start()
         self.addCleanup(sleep.stop)
+        self.addCleanup(self._join_cleanup_thread)
+
+    def _join_cleanup_thread(self):
+        thread = self.recorder._cleanup_thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=10)
 
     def test_recording_processes_inherit_stderr(self):
         producer = Mock()
@@ -892,6 +898,176 @@ class GroupUploadTests(unittest.TestCase):
             for call in self.worker.enqueue.call_args_list
         }
         self.assertEqual(captions[segment.name], "channel\n20.11.2026")
+
+    def test_disk_cleanup_uploads_pending_group_segments_and_skips_blocked(self):
+        uploaded, _ = self.files[0]
+        attempted, _ = self.files[1]
+        self.db.mark_uploaded(Path(uploaded).name, 42)
+        self.db.claim_group_upload([Path(attempted).name])
+        self.response.json.return_value = {
+            "result": [{"message_id": i + 1} for i in range(8)]
+        }
+        self.recorder.free_space_gb = Mock(side_effect=[0.5, 0.5, 5.0])
+
+        with patch.object(Config, "GROUP_SEGMENTS", True):
+            self.recorder.start_disk_cleanup()
+            self._join_cleanup_thread()
+
+        self.post.assert_called_once()
+        media = json.loads(self.post.call_args.kwargs["data"]["media"])
+        self.assertEqual(
+            {Path(item["media"].removeprefix("file://")).name for item in media},
+            {Path(path).name for path, _ in self.files[2:]},
+        )
+        self.assertFalse(any(Path(path).exists() for path, _ in self.files[2:]))
+
+    def test_disk_cleanup_stops_after_enough_space_is_freed(self):
+        for i in range(10, 21):
+            path = self.root / f"session_{i}.mp4"
+            path.write_bytes(b"video")
+            self.files.append((str(path), "caption"))
+        self.recorder.free_space_gb = Mock(side_effect=[0.5, 0.5, 5.0])
+
+        with patch.object(Config, "GROUP_SEGMENTS", True):
+            self.recorder.start_disk_cleanup()
+            self._join_cleanup_thread()
+
+        self.post.assert_called_once()
+        media = json.loads(self.post.call_args.kwargs["data"]["media"])
+        uploaded_names = {
+            Path(item["media"].removeprefix("file://")).name for item in media
+        }
+        self.assertEqual(len(uploaded_names), 10)
+        self.assertEqual(len(self.db.get_uploaded_files()), 10)
+        self.assertFalse(any((self.root / name).exists() for name in uploaded_names))
+        self.assertTrue(
+            all(
+                Path(path).exists()
+                for path, _ in self.files
+                if Path(path).name not in uploaded_names
+            )
+        )
+
+    def test_disk_cleanup_enqueues_each_individual_segment_once(self):
+        self.worker.enqueue = Mock()
+        self.recorder.free_space_gb = Mock(return_value=0.5)
+
+        with patch.object(Config, "GROUP_SEGMENTS", False):
+            self.recorder.start_disk_cleanup()
+            self._join_cleanup_thread()
+            self.recorder.start_disk_cleanup()
+            self._join_cleanup_thread()
+
+            self.assertEqual(
+                [Path(call.args[0]).name for call in self.worker.enqueue.call_args_list],
+                [Path(path).name for path, _ in self.files],
+            )
+            callback = self.worker.enqueue.call_args_list[0].args[2]
+            callback(self.files[0][0], False)
+            self.recorder.start_disk_cleanup()
+            self._join_cleanup_thread()
+        self.assertEqual(self.worker.enqueue.call_count, 11)
+        self.assertEqual(
+            Path(self.worker.enqueue.call_args.args[0]).name,
+            Path(self.files[0][0]).name,
+        )
+
+    def test_disk_cleanup_skips_while_recording_or_finalizing(self):
+        self.recorder.free_space_gb = Mock(return_value=0.5)
+        self.recorder.running = True
+
+        with patch.object(Config, "GROUP_SEGMENTS", True):
+            self.recorder.start_disk_cleanup()
+            self.assertIsNone(self.recorder._cleanup_thread)
+            self.post.assert_not_called()
+
+            self.recorder.running = False
+            watcher = Mock()
+            watcher.is_alive.return_value = True
+            self.recorder._watcher_thread = watcher
+            self.recorder.start_disk_cleanup()
+            self.assertIsNone(self.recorder._cleanup_thread)
+            self.post.assert_not_called()
+
+    def test_disk_cleanup_with_no_uploadable_files_does_not_fail(self):
+        self.db.claim_group_upload([Path(path).name for path, _ in self.files])
+        self.recorder.free_space_gb = Mock(return_value=0.5)
+
+        with self.assertLogs("app.recorder", level="WARNING") as logs:
+            with patch.object(Config, "GROUP_SEGMENTS", True):
+                self.recorder.start_disk_cleanup()
+                self._join_cleanup_thread()
+
+        self.assertIn(
+            "No uploadable segments found to free disk space", "\n".join(logs.output)
+        )
+        self.post.assert_not_called()
+
+    def test_main_waits_for_space_and_uploads_pending_files_on_low_disk(self):
+        with patch("logging.basicConfig"):
+            from app import main
+
+        self.recorder.free_space_gb = Mock(return_value=0.5)
+        self.recorder.start_recording = Mock()
+        self.recorder.start_recovery = Mock()
+        self.recorder.start_disk_cleanup = Mock(
+            side_effect=self.recorder._cleanup_pending_segments
+        )
+        info = Mock(title="Title", startedAt="2026-12-03T19:00:00+00:00")
+
+        with (
+            patch.object(main, "recorder", self.recorder),
+            patch.object(main, "uploader", self.worker),
+            patch.object(main, "log_memory"),
+            patch.object(Config, "GROUP_SEGMENTS", True),
+            patch.object(Config, "channel", return_value="test"),
+            patch.object(main, "get_platform", return_value=("twitch", "test", "url")),
+            patch.object(main, "check_stream_via_streamlink", return_value=True),
+            patch.object(main, "get_stream_info", return_value=info),
+            patch.object(main.time, "sleep", side_effect=KeyboardInterrupt),
+            self.assertLogs("app", level="WARNING") as logs,
+        ):
+            with self.assertRaises(KeyboardInterrupt):
+                main.main()
+
+        self.recorder.start_disk_cleanup.assert_called_once()
+        self.recorder.start_recording.assert_not_called()
+        self.post.assert_called_once()
+        self.assertFalse(any(Path(path).exists() for path, _ in self.files))
+        self.assertNotIn("MAIN LOOP ERROR", "\n".join(logs.output))
+
+    def test_main_disk_error_from_start_recording_is_not_logged_as_error(self):
+        with patch("logging.basicConfig"):
+            from app import main
+
+        self.recorder.free_space_gb = Mock(return_value=5.0)
+        self.recorder.start_recording = Mock(
+            side_effect=RuntimeError("Disk space low (1.95GB)")
+        )
+        self.recorder.start_recovery = Mock()
+        self.recorder.start_disk_cleanup = Mock()
+        info = Mock(title="Title", startedAt="2026-12-03T19:00:00+00:00")
+
+        with (
+            patch.object(main, "recorder", self.recorder),
+            patch.object(main, "uploader", self.worker),
+            patch.object(main, "log_memory"),
+            patch.object(Config, "GROUP_SEGMENTS", True),
+            patch.object(Config, "channel", return_value="test"),
+            patch.object(main, "get_platform", return_value=("twitch", "test", "url")),
+            patch.object(main, "check_stream_via_streamlink", return_value=True),
+            patch.object(main, "get_stream_info", return_value=info),
+            patch.object(main.time, "sleep", side_effect=KeyboardInterrupt),
+            self.assertLogs("app", level="WARNING") as logs,
+        ):
+            with self.assertRaises(KeyboardInterrupt):
+                main.main()
+
+        self.recorder.start_disk_cleanup.assert_called()
+        self.assertIn(
+            "Recording not started: Disk space low (1.95GB)", "\n".join(logs.output)
+        )
+        self.assertNotIn("MAIN LOOP ERROR", "\n".join(logs.output))
 
 
 if __name__ == "__main__":
